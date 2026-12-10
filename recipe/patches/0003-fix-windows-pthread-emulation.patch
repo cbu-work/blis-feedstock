@@ -1,0 +1,69 @@
+From 602079c4fa44ab7d53c157111b8333921538850c Mon Sep 17 00:00:00 2001
+From: Devin Matthews <damatthews@smu.edu>
+Date: Fri, 4 Dec 2026 19:20:48 +0100
+Subject: [PATCH] Fix bug in Windows pthread emulation.
+
+Details:
+- The CreateThread function was passed a pointer to a local struct containing the "real" thread function, argument struct, and return value proxy pointer. However, by the time the thread function runs, and certainly by the time it tries to set the return value, the local struct is out of scope and may contain uninitialized data.
+- This manifested as a rare segfault (#937).
+- This PR moves the thread func and param pointers to bli_pthread_t so that they have sufficient lifetime.
+---
+ frame/thread/bli_pthread.c | 20 +++++++-------------
+ frame/thread/bli_pthread.h |  2 ++
+ 2 files changed, 9 insertions(+), 13 deletions(-)
+
+diff --git a/frame/thread/bli_pthread.c b/frame/thread/bli_pthread.c
+index 3f9c31ac0b..25015c45d1 100644
+--- a/frame/thread/bli_pthread.c
++++ b/frame/thread/bli_pthread.c
+@@ -211,21 +211,13 @@ int bli_pthread_equal
+ 
+ // -- pthread_create(), pthread_join() --
+ 
+-typedef struct bli_thread_param
+-{
+-	void* (*start_routine)( void* );
+-	void*   param;
+-	void**  retval;
+-
+-} bli_thread_param;
+-
+ static DWORD bli_thread_func
+      (
+-       void* param_
++       void* thread_
+      )
+ {
+-	bli_thread_param* param = param_;
+-	*param->retval = param->start_routine( param->param );
++	bli_pthread_t* thread = thread_;
++	thread->retval = thread->start_routine( thread->arg );
+ 	return 0;
+ }
+ 
+@@ -238,8 +230,10 @@ int bli_pthread_create
+      )
+ {
+ 	if ( attr ) return EINVAL;
+-	bli_thread_param param = { start_routine, arg, &thread->retval };
+-	thread->handle = CreateThread( NULL, 0, bli_thread_func, &param, 0, NULL );
++	thread->start_routine = start_routine;
++	thread->arg = arg;
++	thread->retval = NULL;
++	thread->handle = CreateThread( NULL, 0, bli_thread_func, thread, 0, NULL );
+ 	if ( !thread->handle ) return EAGAIN;
+ 	return 0;
+ }
+diff --git a/frame/thread/bli_pthread.h b/frame/thread/bli_pthread.h
+index cac17959a2..9b13a0ceec 100644
+--- a/frame/thread/bli_pthread.h
++++ b/frame/thread/bli_pthread.h
+@@ -75,6 +75,8 @@ typedef int bli_pthread_barrierattr_t;
+ typedef struct bli_pthread_s
+ {
+     HANDLE handle;
++    void *(*start_routine)(void*);
++    void* arg;
+     void* retval;
+ } bli_pthread_t;
+ typedef void bli_pthread_attr_t;
